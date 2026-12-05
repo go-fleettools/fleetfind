@@ -366,11 +366,12 @@ func TestACoverageNeverDropsAnUnreadRepositoryFromTheDenominator(t *testing.T) {
 		{Org: "a", Name: "bad", Lang: "Go"}, {Org: "a", Name: "never", Lang: "Go"},
 		{Org: "a", Name: "md", Lang: "Markdown"},
 	}
+	now := time.Now()
 	x := &index{Schema: indexSchema, Entries: map[string]entry{
-		"a/ok": {Status: statusOK}, "a/abs": {Status: statusAbsent},
+		"a/ok": {Status: statusOK}, "a/abs": {Status: statusAbsent, Checked: now.Format(time.RFC3339)},
 		"a/bad": {Status: statusUnread, Reason: "proxy: timeout"},
 	}}
-	c := measure(rs, x)
+	c := measure(rs, x, now)
 	if c.Indexed != 1 || c.Absent != 1 || c.Unread != 2 || c.NotGo != 1 || c.Total != 5 {
 		t.Errorf("%+v", c)
 	}
@@ -379,11 +380,11 @@ func TestACoverageNeverDropsAnUnreadRepositoryFromTheDenominator(t *testing.T) {
 	}
 	// An index of another schema reads as unread, whatever its entries say.
 	x.Schema = 0
-	if c := measure(rs, x); c.Indexed != 0 || c.Unread != 4 || c.Reasons[staleSchemaReason] != 3 {
+	if c := measure(rs, x, now); c.Indexed != 0 || c.Unread != 4 || c.Reasons[staleSchemaReason] != 3 {
 		t.Errorf("old schema: %+v", c)
 	}
 	// With no index at all, every Go repository is unread, not "zero found".
-	if c := measure(rs, nil); c.Unread != 4 || c.Indexed != 0 {
+	if c := measure(rs, nil, now); c.Unread != 4 || c.Indexed != 0 {
 		t.Errorf("no index: %+v", c)
 	}
 }

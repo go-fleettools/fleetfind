@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,22 @@ const indexSchema = 2
 // answer is a moment, not a fact about the repository.
 const absentTTL = 24 * time.Hour
 
+// clockSkew is how far ahead of now a Checked date may be and still be
+// believed: another machine's clock, a moment after a correction.
+const clockSkew = 5 * time.Minute
+
+// absentFresh is THE expiry rule for an `absent` entry, used both when building
+// the index and when answering from it: its Checked date parses and lies in
+// [now-absentTTL, now+clockSkew]. A date in the future beyond the skew is not
+// believed (a clock that ran ahead would make "absent" permanent).
+func absentFresh(checked string, now time.Time) bool {
+	// A date that does not parse is the zero time, which is about 2000 years
+	// old: Sub saturates and the TTL test below refuses it. No separate guard.
+	t, _ := time.Parse(time.RFC3339, checked)
+	d := now.Sub(t)
+	return d >= -clockSkew && d < absentTTL
+}
+
 type entry struct {
 	Checked   string   `json:"checked,omitempty"` // RFC 3339, when the proxy was asked
 	Pushed    string   `json:"pushed"`
@@ -90,31 +107,103 @@ func indexPath(cachePath string) string {
 	return filepath.Join(filepath.Dir(cachePath), "index.json")
 }
 
+// saveIndex writes through a temporary file of its own (two sessions running
+// `-index` at once must not share a name), syncs it, then renames it over the
+// index: a reader sees the old index or the new one, never half of either.
 func saveIndex(at string, x *index) error {
-	if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
-		return err
-	}
+	dir := filepath.Dir(at)
+	// A directory that cannot be made is reported by CreateTemp just below.
+	_ = os.MkdirAll(dir, 0o755)
 	b, err := json.Marshal(x)
 	if err != nil {
 		return err
 	}
-	tmp := at + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.CreateTemp(dir, ".index-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, at)
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, at)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
-func loadIndex(at string) (*index, error) {
-	b, err := os.ReadFile(at)
+// Size caps of the two cache files, read through io.LimitReader. Today the
+// index is 1.4 MB and the inventory 0.4 MB; the caps are about 45 and 85 times
+// that. A file over its cap is REFUSED with an error, never read in part and
+// never silently rebuilt.
+const (
+	maxIndexFile = 64 << 20
+	maxCacheFile = 32 << 20
+)
+
+// errTooBig marks a refusal over a size cap.
+var errTooBig = errors.New("refused: file over its size cap")
+
+// readBounded reads at most max bytes of a file; one more is a refusal.
+func readBounded(at string, max int64) ([]byte, error) {
+	f, err := os.Open(at)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("%w: %s is over %d MiB", errTooBig, filepath.Base(at), max>>20)
+	}
+	return b, nil
+}
+
+func decodeIndex(b []byte) (*index, error) {
 	var x index
 	if err := json.Unmarshal(b, &x); err != nil {
 		return nil, err
 	}
 	return &x, nil
+}
+
+func loadIndex(at string) (*index, error) {
+	b, err := readBounded(at, maxIndexFile)
+	if err != nil {
+		return nil, err
+	}
+	return decodeIndex(b)
+}
+
+// previousIndex is the index a rebuild starts from. A missing or unparsable one
+// is simply rebuilt; a REFUSED one (over its cap) is an error, because
+// rebuilding over it would hide that something wrote 64 MiB into the cache.
+func previousIndex(at string) (*index, error) {
+	x, err := loadIndex(at)
+	if errors.Is(err, errTooBig) {
+		return nil, err
+	}
+	return x, nil
+}
+
+// safe makes text from a cache file printable on a terminal: anything holding a
+// control character (ESC, CR, LF, NUL, DEL, C1) or invalid UTF-8 is quoted.
+// Repository names and reasons are read from files another program may have
+// written; a name must not be able to rewrite the screen or forge a line.
+func safe(s string) string {
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, unicode.IsControl) {
+		return s
+	}
+	return strconv.Quote(s)
 }
 
 // ---- names and identifiers out of a module zip ----------------------------
@@ -405,8 +494,7 @@ func isCurrent(e entry, pushed string, now time.Time) bool {
 	case statusOK:
 		return true
 	case statusAbsent:
-		t, err := time.Parse(time.RFC3339, e.Checked)
-		return err == nil && now.Sub(t) < absentTTL
+		return absentFresh(e.Checked, now)
 	}
 	return false
 }
@@ -482,9 +570,12 @@ type coverage struct {
 	UnreadNames                           []string // org/name of every unread Go repository
 }
 
-const staleSchemaReason = "index written by an older fleetfind (run `fleetfind -index`)"
+const (
+	staleSchemaReason = "index written by another fleetfind version (run `fleetfind -index`)"
+	staleAbsentReason = "absent entries not re-checked in 24 h (run `fleetfind -index`)"
+)
 
-func measure(rs []repo, x *index) coverage {
+func measure(rs []repo, x *index, now time.Time) coverage {
 	c := coverage{Total: len(rs), Reasons: map[string]int{}}
 	for _, r := range rs {
 		if !goish(r.Lang) {
@@ -496,23 +587,28 @@ func measure(rs []repo, x *index) coverage {
 		if x != nil {
 			e, ok = x.Entries[r.Org+"/"+r.Name]
 		}
-		name := r.Org + "/" + r.Name
+		name := safe(r.Org + "/" + r.Name)
+		reason := ""
 		switch {
 		case !ok:
-			c.Unread++
-			c.Reasons["not attempted"]++
-			c.UnreadNames = append(c.UnreadNames, name)
+			reason = "not attempted"
 		case x.Schema != indexSchema:
-			c.Unread++
-			c.Reasons[staleSchemaReason]++
-			c.UnreadNames = append(c.UnreadNames, name)
+			reason = staleSchemaReason
 		case e.Status == statusOK:
 			c.Indexed++
-		case e.Status == statusAbsent:
+		case e.Status == statusAbsent && absentFresh(e.Checked, now):
 			c.Absent++
+		case e.Status == statusAbsent:
+			reason = staleAbsentReason
 		default:
+			reason = safe(e.Reason)
+			if reason == "" {
+				reason = "no reason recorded"
+			}
+		}
+		if reason != "" {
 			c.Unread++
-			c.Reasons[e.Reason]++
+			c.Reasons[reason]++
 			c.UnreadNames = append(c.UnreadNames, name)
 		}
 	}
