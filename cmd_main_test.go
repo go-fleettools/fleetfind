@@ -1,7 +1,7 @@
 package main
 
 // main() is driven as a child process: the test binary re-runs itself with
-// FLEETFIND_ARGS set, and TestMain hands those arguments to main().
+// FLEETFIND_ARGS set, and TestChildMain hands those arguments to main().
 
 import (
 	"bytes"
@@ -14,19 +14,22 @@ import (
 	"time"
 )
 
-func TestMain(m *testing.M) {
-	if args, ok := os.LookupEnv("FLEETFIND_ARGS"); ok {
-		os.Args = append([]string{"fleetfind"}, strings.Fields(args)...)
-		main()
-		os.Exit(0)
+// TestChildMain is not a test: it is the child process of runMain. Without
+// FLEETFIND_ARGS it does nothing. (No TestMain: mutsweep's triage adds its own.)
+func TestChildMain(t *testing.T) {
+	args, ok := os.LookupEnv("FLEETFIND_ARGS")
+	if !ok {
+		return
 	}
-	os.Exit(m.Run())
+	os.Args = append([]string{"fleetfind"}, strings.Fields(args)...)
+	main()
+	os.Exit(0)
 }
 
 // runMain runs main() with args and returns its exit code, stdout and stderr.
 func runMain(t *testing.T, args string) (code int, stdout, stderr string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0])
+	cmd := exec.Command(os.Args[0], "-test.run=^TestChildMain$")
 	cmd.Env = append(os.Environ(), "FLEETFIND_ARGS="+args)
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
