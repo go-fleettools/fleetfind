@@ -57,7 +57,20 @@ const (
 	statusUnread = "unread" // we could not read it: network, 5xx, refusal over a bound
 )
 
+// indexSchema is the version of what an entry holds. ⛔ An index written by an
+// older schema is never "current": it is read again. (2026-12-05: go-embedded-r
+// found `fleetfind quantile` empty, "1694 already current", while the proxy had
+// go-statistics/stats — its entry was `absent`, written before the first tag
+// reached the proxy, and `absent` was reused for as long as pushed_at held.)
+const indexSchema = 2
+
+// absentTTL is how long "the proxy has no module" is believed. A repository
+// tagged for the first time is absent until the proxy has fetched it, so the
+// answer is a moment, not a fact about the repository.
+const absentTTL = 24 * time.Hour
+
 type entry struct {
+	Checked   string   `json:"checked,omitempty"` // RFC 3339, when the proxy was asked
 	Pushed    string   `json:"pushed"`
 	Version   string   `json:"version,omitempty"`
 	Status    string   `json:"status"`
@@ -68,6 +81,7 @@ type entry struct {
 }
 
 type index struct {
+	Schema  int              `json:"schema"`
 	Taken   time.Time        `json:"taken"`
 	Entries map[string]entry `json:"entries"`
 }
@@ -380,11 +394,28 @@ type buildStats struct {
 	Reused, Fetched, NotGo int
 }
 
-// buildIndex reads every repository that is not already current. A repository
-// is current when the index holds a non-unread entry for the same pushed_at;
-// an unread one is always tried again.
+// isCurrent: an `ok` entry is current while pushed_at holds; an `absent` one
+// only while it is younger than absentTTL (and has a Checked date at all); an
+// unread one never is.
+func isCurrent(e entry, pushed string, now time.Time) bool {
+	if e.Pushed != pushed {
+		return false
+	}
+	switch e.Status {
+	case statusOK:
+		return true
+	case statusAbsent:
+		t, err := time.Parse(time.RFC3339, e.Checked)
+		return err == nil && now.Sub(t) < absentTTL
+	}
+	return false
+}
+
+// buildIndex reads every repository that is not already current (see
+// isCurrent), and every repository of an index written by another schema.
 func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.Writer) (*index, buildStats) {
-	x := &index{Taken: time.Now(), Entries: map[string]entry{}}
+	now := time.Now()
+	x := &index{Schema: indexSchema, Taken: now, Entries: map[string]entry{}}
 	var st buildStats
 	type job struct {
 		key string
@@ -397,8 +428,8 @@ func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.W
 			continue
 		}
 		key := r.Org + "/" + r.Name
-		if old != nil {
-			if e, ok := old.Entries[key]; ok && e.Status != statusUnread && e.Pushed == r.Pushed {
+		if old != nil && old.Schema == indexSchema {
+			if e, ok := old.Entries[key]; ok && isCurrent(e, r.Pushed, now) {
 				x.Entries[key] = e
 				st.Reused++
 				continue
@@ -420,6 +451,7 @@ func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.W
 			for j := range ch {
 				e := fetch(j.r.Org, j.r.Name)
 				e.Pushed = j.r.Pushed
+				e.Checked = now.UTC().Format(time.RFC3339)
 				mu.Lock()
 				x.Entries[j.key] = e
 				done++
@@ -447,7 +479,10 @@ func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.W
 type coverage struct {
 	Total, NotGo, Indexed, Absent, Unread int
 	Reasons                               map[string]int
+	UnreadNames                           []string // org/name of every unread Go repository
 }
+
+const staleSchemaReason = "index written by an older fleetfind (run `fleetfind -index`)"
 
 func measure(rs []repo, x *index) coverage {
 	c := coverage{Total: len(rs), Reasons: map[string]int{}}
@@ -461,10 +496,16 @@ func measure(rs []repo, x *index) coverage {
 		if x != nil {
 			e, ok = x.Entries[r.Org+"/"+r.Name]
 		}
+		name := r.Org + "/" + r.Name
 		switch {
 		case !ok:
 			c.Unread++
 			c.Reasons["not attempted"]++
+			c.UnreadNames = append(c.UnreadNames, name)
+		case x.Schema != indexSchema:
+			c.Unread++
+			c.Reasons[staleSchemaReason]++
+			c.UnreadNames = append(c.UnreadNames, name)
 		case e.Status == statusOK:
 			c.Indexed++
 		case e.Status == statusAbsent:
@@ -472,6 +513,7 @@ func measure(rs []repo, x *index) coverage {
 		default:
 			c.Unread++
 			c.Reasons[e.Reason]++
+			c.UnreadNames = append(c.UnreadNames, name)
 		}
 	}
 	return c

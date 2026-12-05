@@ -161,8 +161,18 @@ func zeroMessage(c *cache, x *index, cov coverage, q string) string {
 		return fmt.Sprintf("nothing in %d repositories (taken %s) matches %q; files and identifiers were read for %d Go repositories, %d are not in the module proxy",
 			len(c.Repos), date, q, cov.Indexed, cov.Absent)
 	}
-	return fmt.Sprintf("nothing found for %q in the names and descriptions of %d repositories (taken %s) or in the files and identifiers of the %d Go repositories read — but %d could NOT be read, so this is not a NO.\n%s",
-		q, len(c.Repos), date, cov.Indexed, cov.Unread, cov)
+	return fmt.Sprintf("nothing found for %q in the names and descriptions of %d repositories (taken %s) or in the files and identifiers of the %d Go repositories read — but %d could NOT be read, so this is not a NO.\nunread: %s\n%s",
+		q, len(c.Repos), date, cov.Indexed, cov.Unread, nameList(cov.UnreadNames, maxNamed), cov)
+}
+
+const maxNamed = 12
+
+// nameList names up to n repositories and counts the rest.
+func nameList(names []string, n int) string {
+	if len(names) <= n {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(names[:n], ", ") + fmt.Sprintf(", and %d more", len(names)-n)
 }
 
 // stale is how old an inventory may be before an answer from it is worth
