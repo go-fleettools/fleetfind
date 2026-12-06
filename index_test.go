@@ -265,7 +265,7 @@ func TestBuildIndexOnlyReadsWhatChanged(t *testing.T) {
 		{Org: "a", Name: "docs", Pushed: "p1", Lang: "Markdown"},
 		{Org: "a", Name: "new", Pushed: "p1"},
 	}
-	old := &index{Entries: map[string]entry{
+	old := &index{Schema: indexSchema, Entries: map[string]entry{
 		"a/same":   {Pushed: "p1", Status: statusOK},
 		"a/moved":  {Pushed: "p1", Status: statusOK},
 		"a/failed": {Pushed: "p1", Status: statusUnread, Reason: "proxy: timeout"},
@@ -293,22 +293,98 @@ func TestBuildIndexOnlyReadsWhatChanged(t *testing.T) {
 	}
 }
 
+// The exact miss of 2026-12-05: go-statistics/stats sat in the index as `absent`
+// (written before its first tag reached the proxy, no Checked date, an older
+// schema), `-index` called it already current, and `quantile` found nothing.
+func TestAnAbsentEntryOfAnOlderIndexIsReadAgainAndTheFileIsFound(t *testing.T) {
+	rs := []repo{{Org: "go-statistics", Name: "stats", Pushed: "p1", Lang: "Go"}}
+	old := &index{Entries: map[string]entry{
+		"go-statistics/stats": {Pushed: "p1", Status: statusAbsent, Reason: "not in the proxy"},
+	}}
+	fetch := func(org, name string) entry {
+		return entry{Status: statusOK, Files: []string{"quantile.go"}}
+	}
+	x, st := buildIndex(old, rs, fetch, 1, nil)
+	if st.Reused != 0 || st.Fetched != 1 {
+		t.Fatalf("stats %+v", st)
+	}
+	hits := searchIndex(rs, x, []string{"quantile"}, false)
+	if len(hits) != 1 || hits[0].matches[0] != "file:quantile.go" {
+		t.Fatalf("hits %+v", hits)
+	}
+}
+
+func TestAnAbsentEntryExpiresButAFreshOneIsKept(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339) }
+	cases := []struct {
+		name string
+		e    entry
+		want bool
+	}{
+		{"ok", entry{Pushed: "p", Status: statusOK}, true},
+		{"ok pushed since", entry{Pushed: "q", Status: statusOK}, false},
+		{"absent fresh", entry{Pushed: "p", Status: statusAbsent, Checked: at(time.Hour)}, true},
+		{"absent expired", entry{Pushed: "p", Status: statusAbsent, Checked: at(48 * time.Hour)}, false},
+		{"absent never dated", entry{Pushed: "p", Status: statusAbsent}, false},
+		{"unread", entry{Pushed: "p", Status: statusUnread}, false},
+	}
+	for _, c := range cases {
+		if got := isCurrent(c.e, "p", now); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestAnIndexOfAnOlderSchemaIsNeverCurrent(t *testing.T) {
+	rs := []repo{{Org: "a", Name: "r", Pushed: "p", Lang: "Go"}}
+	old := &index{Schema: indexSchema - 1, Entries: map[string]entry{"a/r": {Pushed: "p", Status: statusOK}}}
+	_, st := buildIndex(old, rs, func(string, string) entry { return entry{Status: statusOK} }, 1, nil)
+	if st.Reused != 0 || st.Fetched != 1 {
+		t.Errorf("stats %+v", st)
+	}
+}
+
+func TestNothingFoundNamesTheUnreadRepositories(t *testing.T) {
+	c := &cache{Taken: time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC), Repos: make([]repo, 404)}
+	var names []string
+	for i := 0; i < 15; i++ {
+		names = append(names, fmt.Sprintf("o/r%d", i))
+	}
+	msg := zeroMessage(c, &index{}, coverage{Indexed: 404, Unread: 15, UnreadNames: names}, "quantile")
+	if !strings.Contains(msg, "unread: o/r0, ") || !strings.Contains(msg, "o/r11, and 3 more") || strings.Contains(msg, "o/r12") {
+		t.Errorf("%q", msg)
+	}
+	if got := nameList(names[:2], 12); got != "o/r0, o/r1" {
+		t.Errorf("short list %q", got)
+	}
+}
+
 func TestACoverageNeverDropsAnUnreadRepositoryFromTheDenominator(t *testing.T) {
 	rs := []repo{
 		{Org: "a", Name: "ok", Lang: "Go"}, {Org: "a", Name: "abs", Lang: "Go"},
 		{Org: "a", Name: "bad", Lang: "Go"}, {Org: "a", Name: "never", Lang: "Go"},
 		{Org: "a", Name: "md", Lang: "Markdown"},
 	}
-	x := &index{Entries: map[string]entry{
-		"a/ok": {Status: statusOK}, "a/abs": {Status: statusAbsent},
+	now := time.Now()
+	x := &index{Schema: indexSchema, Entries: map[string]entry{
+		"a/ok": {Status: statusOK}, "a/abs": {Status: statusAbsent, Checked: now.Format(time.RFC3339)},
 		"a/bad": {Status: statusUnread, Reason: "proxy: timeout"},
 	}}
-	c := measure(rs, x)
+	c := measure(rs, x, now)
 	if c.Indexed != 1 || c.Absent != 1 || c.Unread != 2 || c.NotGo != 1 || c.Total != 5 {
 		t.Errorf("%+v", c)
 	}
+	if got := strings.Join(c.UnreadNames, ","); got != "a/bad,a/never" {
+		t.Errorf("unread names %q", got)
+	}
+	// An index of another schema reads as unread, whatever its entries say.
+	x.Schema = 0
+	if c := measure(rs, x, now); c.Indexed != 0 || c.Unread != 4 || c.Reasons[staleSchemaReason] != 3 {
+		t.Errorf("old schema: %+v", c)
+	}
 	// With no index at all, every Go repository is unread, not "zero found".
-	if c := measure(rs, nil); c.Unread != 4 || c.Indexed != 0 {
+	if c := measure(rs, nil, now); c.Unread != 4 || c.Indexed != 0 {
 		t.Errorf("no index: %+v", c)
 	}
 }

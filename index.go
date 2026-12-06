@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +58,36 @@ const (
 	statusUnread = "unread" // we could not read it: network, 5xx, refusal over a bound
 )
 
+// indexSchema is the version of what an entry holds. ⛔ An index written by an
+// older schema is never "current": it is read again. (2026-12-05: go-embedded-r
+// found `fleetfind quantile` empty, "1694 already current", while the proxy had
+// go-statistics/stats — its entry was `absent`, written before the first tag
+// reached the proxy, and `absent` was reused for as long as pushed_at held.)
+const indexSchema = 2
+
+// absentTTL is how long "the proxy has no module" is believed. A repository
+// tagged for the first time is absent until the proxy has fetched it, so the
+// answer is a moment, not a fact about the repository.
+const absentTTL = 24 * time.Hour
+
+// clockSkew is how far ahead of now a Checked date may be and still be
+// believed: another machine's clock, a moment after a correction.
+const clockSkew = 5 * time.Minute
+
+// absentFresh is THE expiry rule for an `absent` entry, used both when building
+// the index and when answering from it: its Checked date parses and lies in
+// [now-absentTTL, now+clockSkew]. A date in the future beyond the skew is not
+// believed (a clock that ran ahead would make "absent" permanent).
+func absentFresh(checked string, now time.Time) bool {
+	// A date that does not parse is the zero time, which is about 2000 years
+	// old: Sub saturates and the TTL test below refuses it. No separate guard.
+	t, _ := time.Parse(time.RFC3339, checked)
+	d := now.Sub(t)
+	return d >= -clockSkew && d < absentTTL
+}
+
 type entry struct {
+	Checked   string   `json:"checked,omitempty"` // RFC 3339, when the proxy was asked
 	Pushed    string   `json:"pushed"`
 	Version   string   `json:"version,omitempty"`
 	Status    string   `json:"status"`
@@ -68,6 +98,7 @@ type entry struct {
 }
 
 type index struct {
+	Schema  int              `json:"schema"`
 	Taken   time.Time        `json:"taken"`
 	Entries map[string]entry `json:"entries"`
 }
@@ -76,31 +107,117 @@ func indexPath(cachePath string) string {
 	return filepath.Join(filepath.Dir(cachePath), "index.json")
 }
 
+// Test seams of saveIndex: the two calls whose failure cannot be provoked on a
+// healthy disk.
+var (
+	syncFile  = func(f *os.File) error { return f.Sync() }
+	closeFile = func(f *os.File) error { return f.Close() }
+)
+
+// saveIndex writes through a temporary file of its own (two sessions running
+// `-index` at once must not share a name), syncs it, then renames it over the
+// index: a reader sees the old index or the new one, never half of either.
 func saveIndex(at string, x *index) error {
-	if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
-		return err
-	}
+	// (syncFile and closeFile are seams so a test can make them fail.)
+	dir := filepath.Dir(at)
+	// A directory that cannot be made is reported by CreateTemp just below.
+	_ = os.MkdirAll(dir, 0o755)
 	b, err := json.Marshal(x)
 	if err != nil {
 		return err
 	}
-	tmp := at + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	f, err := os.CreateTemp(dir, ".index-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, at)
+	tmp := f.Name()
+	_, err = f.Write(b)
+	if err == nil {
+		err = syncFile(f)
+	}
+	if cerr := closeFile(f); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, at)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
-func loadIndex(at string) (*index, error) {
-	b, err := os.ReadFile(at)
+// Size caps of the two cache files, read through io.LimitReader. Today the
+// index is 1.4 MB and the inventory 0.4 MB; the caps are about 45 and 85 times
+// that. A file over its cap is REFUSED with an error, never read in part and
+// never silently rebuilt.
+const (
+	maxIndexFile = 64 << 20
+	maxCacheFile = 32 << 20
+)
+
+// errTooBig marks a refusal over a size cap.
+var errTooBig = errors.New("refused: file over its size cap")
+
+// readBounded reads at most max bytes of a file; one more is a refusal.
+func readBounded(at string, max int64) ([]byte, error) {
+	f, err := os.Open(at)
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("%w: %s is over %d MiB", errTooBig, filepath.Base(at), max>>20)
+	}
+	return b, nil
+}
+
+func decodeIndex(b []byte) (*index, error) {
 	var x index
 	if err := json.Unmarshal(b, &x); err != nil {
 		return nil, err
 	}
 	return &x, nil
+}
+
+func loadIndex(at string) (*index, error) {
+	b, err := readBounded(at, maxIndexFile)
+	if err != nil {
+		return nil, err
+	}
+	return decodeIndex(b)
+}
+
+// previousIndex is the index a rebuild starts from. A missing or unparsable one
+// is simply rebuilt; a REFUSED one (over its cap) is an error, because
+// rebuilding over it would hide that something wrote 64 MiB into the cache.
+func previousIndex(at string) (*index, error) {
+	x, err := loadIndex(at)
+	if errors.Is(err, errTooBig) {
+		return nil, err
+	}
+	return x, nil
+}
+
+// safe makes text from a cache file printable on a terminal: anything holding a
+// control character (ESC, CR, LF, NUL, DEL, C1) or invalid UTF-8 is quoted.
+// Repository names and reasons are read from files another program may have
+// written; a name must not be able to rewrite the screen or forge a line.
+func unprintable(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Bidi_Control, r)
+}
+
+func safe(s string) string {
+	// Bidi controls and other format runes (Cf) reorder or hide text on a
+	// terminal just as an escape sequence does.
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, unprintable) {
+		return s
+	}
+	return strconv.Quote(s)
 }
 
 // ---- names and identifiers out of a module zip ----------------------------
@@ -380,11 +497,27 @@ type buildStats struct {
 	Reused, Fetched, NotGo int
 }
 
-// buildIndex reads every repository that is not already current. A repository
-// is current when the index holds a non-unread entry for the same pushed_at;
-// an unread one is always tried again.
+// isCurrent: an `ok` entry is current while pushed_at holds; an `absent` one
+// only while it is younger than absentTTL (and has a Checked date at all); an
+// unread one never is.
+func isCurrent(e entry, pushed string, now time.Time) bool {
+	if e.Pushed != pushed {
+		return false
+	}
+	switch e.Status {
+	case statusOK:
+		return true
+	case statusAbsent:
+		return absentFresh(e.Checked, now)
+	}
+	return false
+}
+
+// buildIndex reads every repository that is not already current (see
+// isCurrent), and every repository of an index written by another schema.
 func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.Writer) (*index, buildStats) {
-	x := &index{Taken: time.Now(), Entries: map[string]entry{}}
+	now := time.Now()
+	x := &index{Schema: indexSchema, Taken: now, Entries: map[string]entry{}}
 	var st buildStats
 	type job struct {
 		key string
@@ -397,8 +530,8 @@ func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.W
 			continue
 		}
 		key := r.Org + "/" + r.Name
-		if old != nil {
-			if e, ok := old.Entries[key]; ok && e.Status != statusUnread && e.Pushed == r.Pushed {
+		if old != nil && old.Schema == indexSchema {
+			if e, ok := old.Entries[key]; ok && isCurrent(e, r.Pushed, now) {
 				x.Entries[key] = e
 				st.Reused++
 				continue
@@ -420,6 +553,7 @@ func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.W
 			for j := range ch {
 				e := fetch(j.r.Org, j.r.Name)
 				e.Pushed = j.r.Pushed
+				e.Checked = now.UTC().Format(time.RFC3339)
 				mu.Lock()
 				x.Entries[j.key] = e
 				done++
@@ -447,9 +581,16 @@ func buildIndex(old *index, rs []repo, fetch fetchFn, workers int, progress io.W
 type coverage struct {
 	Total, NotGo, Indexed, Absent, Unread int
 	Reasons                               map[string]int
+	UnreadNames                           []string // org/name of every unread Go repository
 }
 
-func measure(rs []repo, x *index) coverage {
+const (
+	staleSchemaReason = "index written by another fleetfind version (run `fleetfind -index`)"
+	stalePushedReason = "entry older than the repository's last push (run `fleetfind -index`)"
+	staleAbsentReason = "absent entries not re-checked in 24 h (run `fleetfind -index`)"
+)
+
+func measure(rs []repo, x *index, now time.Time) coverage {
 	c := coverage{Total: len(rs), Reasons: map[string]int{}}
 	for _, r := range rs {
 		if !goish(r.Lang) {
@@ -461,17 +602,31 @@ func measure(rs []repo, x *index) coverage {
 		if x != nil {
 			e, ok = x.Entries[r.Org+"/"+r.Name]
 		}
+		name := safe(r.Org + "/" + r.Name)
+		reason := ""
 		switch {
 		case !ok:
-			c.Unread++
-			c.Reasons["not attempted"]++
-		case e.Status == statusOK:
+			reason = "not attempted"
+		case x.Schema != indexSchema:
+			reason = staleSchemaReason
+		case isCurrent(e, r.Pushed, now) && e.Status == statusOK:
 			c.Indexed++
-		case e.Status == statusAbsent:
+		case isCurrent(e, r.Pushed, now):
 			c.Absent++
+		case e.Pushed != r.Pushed && (e.Status == statusOK || e.Status == statusAbsent):
+			reason = stalePushedReason
+		case e.Status == statusAbsent:
+			reason = staleAbsentReason
 		default:
+			reason = safe(e.Reason)
+			if reason == "" {
+				reason = "no reason recorded"
+			}
+		}
+		if reason != "" {
 			c.Unread++
-			c.Reasons[e.Reason]++
+			c.Reasons[reason]++
+			c.UnreadNames = append(c.UnreadNames, name)
 		}
 	}
 	return c

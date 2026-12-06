@@ -15,6 +15,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -81,7 +82,11 @@ func main() {
 			os.Exit(1)
 		}
 		start := time.Now()
-		old, _ := loadIndex(ix) // a missing or unreadable index is simply rebuilt
+		old, err := previousIndex(ix) // a missing or unparsable index is simply rebuilt; a refused one is not
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fleetfind:", err)
+			os.Exit(1)
+		}
 		p := newProxy(*maxZip << 20)
 		x, st := buildIndex(old, c.Repos, p.module, defaultWorkers, os.Stderr)
 		if err := saveIndex(ix, x); err != nil {
@@ -89,7 +94,7 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("index: %d read from the module proxy, %d already current (0 GitHub calls, %s)\n%s\n",
-			st.Fetched, st.Reused, time.Since(start).Round(time.Second), measure(c.Repos, x))
+			st.Fetched, st.Reused, time.Since(start).Round(time.Second), measure(c.Repos, x, time.Now()))
 		if flag.NArg() == 0 {
 			return
 		}
@@ -103,7 +108,10 @@ func main() {
 	x, xerr := loadIndex(ix)
 	if xerr != nil {
 		x = nil
-		fmt.Fprintln(os.Stderr, "fleetfind: no file and identifier index — names and descriptions only; run `fleetfind -index`")
+		fmt.Fprintln(os.Stderr, indexNote(xerr))
+		if errors.Is(xerr, errTooBig) {
+			os.Exit(1)
+		}
 	}
 	// ⛔ Said before the answer, not after it. An inventory that reads as the
 	// present is the thing this was written to replace.
@@ -116,7 +124,7 @@ func main() {
 	}
 
 	hits := searchIndex(c.Repos, x, flag.Args(), *all)
-	cov := measure(c.Repos, x)
+	cov := measure(c.Repos, x, time.Now())
 	if len(hits) == 0 {
 		// ⛔ Said out loud. A sweep that prints nothing is indistinguishable
 		// from a sweep that could not read.
@@ -140,10 +148,10 @@ func render(w io.Writer, hits []hit) {
 		if h.r.Archived {
 			mark = "  [archived]"
 		}
-		path := h.r.Org + "/" + h.r.Name
-		fmt.Fprintf(w, "%-34s %s%s\n", path, first(h.r.Desc, 92), mark)
+		path := safe(h.r.Org + "/" + h.r.Name)
+		fmt.Fprintf(w, "%-34s %s%s\n", path, safe(first(h.r.Desc, 92)), mark)
 		for _, m := range h.matches {
-			fmt.Fprintf(w, "%-34s %s\n", path, m)
+			fmt.Fprintf(w, "%-34s %s\n", path, safe(m))
 		}
 	}
 }
@@ -161,8 +169,27 @@ func zeroMessage(c *cache, x *index, cov coverage, q string) string {
 		return fmt.Sprintf("nothing in %d repositories (taken %s) matches %q; files and identifiers were read for %d Go repositories, %d are not in the module proxy",
 			len(c.Repos), date, q, cov.Indexed, cov.Absent)
 	}
-	return fmt.Sprintf("nothing found for %q in the names and descriptions of %d repositories (taken %s) or in the files and identifiers of the %d Go repositories read — but %d could NOT be read, so this is not a NO.\n%s",
-		q, len(c.Repos), date, cov.Indexed, cov.Unread, cov)
+	return fmt.Sprintf("nothing found for %q in the names and descriptions of %d repositories (taken %s) or in the files and identifiers of the %d Go repositories read — but %d could NOT be read, so this is not a NO.\nunread: %s\n%s",
+		q, len(c.Repos), date, cov.Indexed, cov.Unread, nameList(cov.UnreadNames, maxNamed), cov)
+}
+
+const maxNamed = 12
+
+// indexNote is what is said when the index could not be loaded: a refusal over
+// the size cap is named, anything else is "no index".
+func indexNote(err error) string {
+	if errors.Is(err, errTooBig) {
+		return "fleetfind: " + err.Error()
+	}
+	return "fleetfind: no file and identifier index — names and descriptions only; run `fleetfind -index`"
+}
+
+// nameList names up to n repositories and counts the rest.
+func nameList(names []string, n int) string {
+	if len(names) <= n {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(names[:n], ", ") + fmt.Sprintf(", and %d more", len(names)-n)
 }
 
 // stale is how old an inventory may be before an answer from it is worth
@@ -329,7 +356,7 @@ func save(at string, c *cache) error {
 }
 
 func load(at string) (*cache, error) {
-	b, err := os.ReadFile(at)
+	b, err := readBounded(at, maxCacheFile)
 	if err != nil {
 		return nil, err
 	}

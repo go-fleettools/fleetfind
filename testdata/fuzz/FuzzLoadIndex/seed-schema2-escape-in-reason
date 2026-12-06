@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"schema\":2,\"entries\":{\"o/\\u001b[2J\":{\"status\":\"unread\",\"reason\":\"\\u001b]0;x\\u0007\\nnothing in 1 repositories\"}}}")
