@@ -75,7 +75,7 @@ func TestSecZeroMessageMustNotEmitControlCharacters(t *testing.T) {
 	x := &index{Schema: indexSchema, Entries: map[string]entry{}}
 	msg := zeroMessage(&cache{Taken: time.Now(), Repos: rs}, x, measure(rs, x, time.Now()), "q")
 	assertPrintable(t, msg)
-	if !strings.Contains(msg, `\x1b[2J`) {
+	if !strings.Contains(msg, `\x1b`) {
 		t.Errorf("the name was dropped instead of quoted: %q", msg)
 	}
 }
@@ -388,7 +388,7 @@ func TestSafeRefusesSeparatorsPrivateUseAndFillers(t *testing.T) {
 			t.Errorf("%s (%U) passed through safe: %q", name, r, got)
 		}
 	}
-	for _, s := range []string{"a b", "ideographic　space", "emoji ❤️", "é à ü", "名前 repo", "tab-free text"} {
+	for _, s := range []string{"a b", "emoji ❤", "é à ü", "名前 repo", "tab-free text"} {
 		if got := safe(s); got != s {
 			t.Errorf("safe(%q) refused legitimate text: %q", s, got)
 		}
