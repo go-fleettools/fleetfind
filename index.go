@@ -107,10 +107,18 @@ func indexPath(cachePath string) string {
 	return filepath.Join(filepath.Dir(cachePath), "index.json")
 }
 
+// Test seams of saveIndex: the two calls whose failure cannot be provoked on a
+// healthy disk.
+var (
+	syncFile  = func(f *os.File) error { return f.Sync() }
+	closeFile = func(f *os.File) error { return f.Close() }
+)
+
 // saveIndex writes through a temporary file of its own (two sessions running
 // `-index` at once must not share a name), syncs it, then renames it over the
 // index: a reader sees the old index or the new one, never half of either.
 func saveIndex(at string, x *index) error {
+	// (syncFile and closeFile are seams so a test can make them fail.)
 	dir := filepath.Dir(at)
 	// A directory that cannot be made is reported by CreateTemp just below.
 	_ = os.MkdirAll(dir, 0o755)
@@ -125,9 +133,9 @@ func saveIndex(at string, x *index) error {
 	tmp := f.Name()
 	_, err = f.Write(b)
 	if err == nil {
-		err = f.Sync()
+		err = syncFile(f)
 	}
-	if cerr := f.Close(); err == nil {
+	if cerr := closeFile(f); err == nil {
 		err = cerr
 	}
 	if err == nil {
@@ -199,8 +207,14 @@ func previousIndex(at string) (*index, error) {
 // control character (ESC, CR, LF, NUL, DEL, C1) or invalid UTF-8 is quoted.
 // Repository names and reasons are read from files another program may have
 // written; a name must not be able to rewrite the screen or forge a line.
+func unprintable(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Bidi_Control, r)
+}
+
 func safe(s string) string {
-	if utf8.ValidString(s) && !strings.ContainsFunc(s, unicode.IsControl) {
+	// Bidi controls and other format runes (Cf) reorder or hide text on a
+	// terminal just as an escape sequence does.
+	if utf8.ValidString(s) && !strings.ContainsFunc(s, unprintable) {
 		return s
 	}
 	return strconv.Quote(s)
@@ -572,6 +586,7 @@ type coverage struct {
 
 const (
 	staleSchemaReason = "index written by another fleetfind version (run `fleetfind -index`)"
+	stalePushedReason = "entry older than the repository's last push (run `fleetfind -index`)"
 	staleAbsentReason = "absent entries not re-checked in 24 h (run `fleetfind -index`)"
 )
 
@@ -594,10 +609,12 @@ func measure(rs []repo, x *index, now time.Time) coverage {
 			reason = "not attempted"
 		case x.Schema != indexSchema:
 			reason = staleSchemaReason
-		case e.Status == statusOK:
+		case isCurrent(e, r.Pushed, now) && e.Status == statusOK:
 			c.Indexed++
-		case e.Status == statusAbsent && absentFresh(e.Checked, now):
+		case isCurrent(e, r.Pushed, now):
 			c.Absent++
+		case e.Pushed != r.Pushed && (e.Status == statusOK || e.Status == statusAbsent):
+			reason = stalePushedReason
 		case e.Status == statusAbsent:
 			reason = staleAbsentReason
 		default:

@@ -105,7 +105,7 @@ func TestSecAReasonFromTheIndexFileMustNotEmitControlCharacters(t *testing.T) {
 // nowhere, so the denominator lost a repository.
 func TestAnEntryWithNeitherStatusNorReasonIsStillUnread(t *testing.T) {
 	rs := []repo{{Org: "o", Name: "a", Pushed: "p", Lang: "Go"}}
-	x := &index{Schema: indexSchema, Entries: map[string]entry{"o/a": {}}}
+	x := &index{Schema: indexSchema, Entries: map[string]entry{"o/a": {Pushed: "p"}}}
 	cov := measure(rs, x, time.Now())
 	if cov.Unread != 1 || cov.Reasons["no reason recorded"] != 1 || len(cov.UnreadNames) != 1 {
 		t.Errorf("%+v", cov)
@@ -183,14 +183,14 @@ func TestSaveIndexFailureLeavesNoTemporaryFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(at, "keep"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveIndex(at, &index{Schema: indexSchema}); err == nil {
+	if err := saveRecovering(t, at); err == nil {
 		t.Fatal("renaming over a non-empty directory succeeded")
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, ".index-*.tmp")); len(left) != 0 {
 		t.Errorf("temporary files left behind: %v", left)
 	}
 	// And a directory that cannot be created is an error, not a panic.
-	if err := saveIndex(filepath.Join(at, "keep", "x", "index.json"), &index{}); err == nil {
+	if err := saveRecovering(t, filepath.Join(at, "keep", "x", "index.json")); err == nil {
 		t.Error("saved under a regular file")
 	}
 }
@@ -277,7 +277,7 @@ func TestAnUnreadableFileIsAnErrorNotAnEmptyRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(ro, 0o700) })
-	if err := saveIndex(filepath.Join(ro, "index.json"), &index{Schema: indexSchema}); err == nil {
+	if err := saveRecovering(t, filepath.Join(ro, "index.json")); err == nil {
 		t.Error("saved into a read-only directory")
 	}
 }
@@ -352,4 +352,39 @@ func FuzzLoadIndex(f *testing.F) {
 			}
 		}
 	})
+}
+
+// N1: an entry older than the repository's last push is unknown, not a NO,
+// whether it says ok or absent.
+func TestAnEntryOlderThanTheLastPushIsUnread(t *testing.T) {
+	now := time.Now()
+	fresh := now.UTC().Format(time.RFC3339)
+	for _, st := range []string{statusOK, statusAbsent} {
+		rs := []repo{{Org: "o", Name: "a", Pushed: "new", Lang: "Go"}}
+		x := &index{Schema: indexSchema, Entries: map[string]entry{"o/a": {Status: st, Pushed: "old", Checked: fresh}}}
+		cov := measure(rs, x, now)
+		if cov.Unread != 1 || cov.Indexed != 0 || cov.Absent != 0 || cov.Reasons[stalePushedReason] != 1 {
+			t.Errorf("%s entry from an older push: %+v", st, cov)
+		}
+		x.Entries["o/a"] = entry{Status: st, Pushed: "new", Checked: fresh}
+		if cov := measure(rs, x, now); cov.Unread != 0 || cov.Indexed+cov.Absent != 1 {
+			t.Errorf("%s entry for the current push: %+v", st, cov)
+		}
+	}
+}
+
+// N2 and N4: rendered hits and bidi/format runes.
+func TestRenderEscapesIndexDataAndSafeRefusesBidi(t *testing.T) {
+	var b strings.Builder
+	render(&b, []hit{{r: repo{Org: "o", Name: "a", Desc: "d\x1b[2Jx"}, matches: []string{"file:\rforged"}}})
+	assertPrintable(t, b.String())
+	for _, r := range []rune{0x202e, 0x200b, 0x2066, 0xfeff} {
+		s := "a" + string(r) + "b"
+		if got := safe(s); got == s {
+			t.Errorf("safe(%q) passed a bidi or format rune through", s)
+		}
+	}
+	if got := safe("plain é"); got != "plain é" {
+		t.Errorf("safe changed printable text: %q", got)
+	}
 }
