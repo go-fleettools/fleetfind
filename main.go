@@ -148,7 +148,7 @@ func render(w io.Writer, hits []hit) {
 		if h.r.Archived {
 			mark = "  [archived]"
 		}
-		path := safe(h.r.Org + "/" + h.r.Name)
+		path := safePath(h.r.Org, h.r.Name)
 		fmt.Fprintf(w, "%-34s %s%s\n", path, safe(first(h.r.Desc, 92)), mark)
 		for _, m := range h.matches {
 			fmt.Fprintf(w, "%-34s %s\n", path, safe(m))

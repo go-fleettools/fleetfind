@@ -213,11 +213,22 @@ func previousIndex(at string) (*index, error) {
 // differ invisibly), private-use runes (Co, no agreed glyph) and the invisible
 // fillers in Other_Default_Ignorable_Code_Point (Hangul fillers U+115F, U+1160,
 // U+3164, U+FFA0, and others). U+180E is Cf and already covered. Other Zs runes
-// such as U+3000 stay: descriptions in CJK text use them legitimately.
+// Round 2: only graphic runes pass (L, M, N, P, S and the ASCII space), so
+// unassigned (Cn) code points and every Zs other than U+0020 (U+202F, U+2000-
+// 200A, U+3000...) are refused; so are noncharacters, U+2800 (braille blank)
+// and ALL variation selectors, even after a non-ASCII base: refusing them
+// outright is simpler than tracking the base, and costs only quoting for an
+// emoji presentation selector in a description.
 func unprintable(r rune) bool {
-	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Bidi_Control, r) ||
-		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || r == 0xa0 ||
-		unicode.Is(unicode.Co, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
+	if r == ' ' {
+		return false
+	}
+	return !unicode.IsGraphic(r) || unicode.Is(unicode.Zs, r) || unicode.IsControl(r) ||
+		unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Bidi_Control, r) ||
+		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+		unicode.Is(unicode.Co, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
+		unicode.Is(unicode.Noncharacter_Code_Point, r) || unicode.Is(unicode.Variation_Selector, r) ||
+		r == 0x2800
 }
 
 func safe(s string) string {
@@ -226,7 +237,54 @@ func safe(s string) string {
 	if utf8.ValidString(s) && !strings.ContainsFunc(s, unprintable) {
 		return s
 	}
-	return strconv.Quote(s)
+	return quoteEscaping(strconv.Quote(s), unprintable)
+}
+
+// quoteEscaping rewrites an already quoted string so every rune that refuse
+// accepts is written as \uXXXX (\UXXXXXXXX) instead of raw: strconv.Quote leaves
+// the refused-but-printable runes (Hangul fillers, U+034F, U+17B4...) as they are.
+func quoteEscaping(q string, refuse func(rune) bool) string {
+	var b strings.Builder
+	for _, r := range q {
+		switch {
+		case !refuse(r):
+			b.WriteRune(r)
+		case r > 0xffff:
+			fmt.Fprintf(&b, `\U%08x`, r)
+		default:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		}
+	}
+	return b.String()
+}
+
+// safeReason is safe, and also escapes the "; " and "×" coverage.String uses to
+// join and count reasons, so a reason cannot forge another one.
+func safeReason(s string) string {
+	if !strings.ContainsAny(s, ";×") {
+		return safe(s)
+	}
+	return quoteEscaping(strconv.Quote(s), func(r rune) bool { return r == ';' || r == '×' || unprintable(r) })
+}
+
+// nameRune is GitHub's own alphabet for an organisation or repository name.
+func nameRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-'
+}
+
+// safePath renders org/name. Each segment must be non-empty and made of
+// [A-Za-z0-9._-]; otherwise the whole path is quoted and every rune outside that
+// alphabet (and the one slash) is written \uXXXX, so a name can never hold the
+// ", " of nameList or the "; " and "×" of coverage.String, nor look like another
+// repository.
+func safePath(org, name string) string {
+	ok := func(s string) bool {
+		return s != "" && !strings.ContainsFunc(s, func(r rune) bool { return !nameRune(r) })
+	}
+	if ok(org) && ok(name) {
+		return org + "/" + name
+	}
+	return quoteEscaping(strconv.Quote(org+"/"+name), func(r rune) bool { return r != '"' && r != '\\' && r != '/' && !nameRune(r) })
 }
 
 // ---- names and identifiers out of a module zip ----------------------------
@@ -611,7 +669,7 @@ func measure(rs []repo, x *index, now time.Time) coverage {
 		if x != nil {
 			e, ok = x.Entries[r.Org+"/"+r.Name]
 		}
-		name := safe(r.Org + "/" + r.Name)
+		name := safePath(r.Org, r.Name)
 		reason := ""
 		switch {
 		case !ok:
@@ -627,7 +685,7 @@ func measure(rs []repo, x *index, now time.Time) coverage {
 		case e.Status == statusAbsent:
 			reason = staleAbsentReason
 		default:
-			reason = safe(e.Reason)
+			reason = safeReason(e.Reason)
 			if reason == "" {
 				reason = "no reason recorded"
 			}
