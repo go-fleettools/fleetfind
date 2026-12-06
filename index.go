@@ -207,8 +207,17 @@ func previousIndex(at string) (*index, error) {
 // control character (ESC, CR, LF, NUL, DEL, C1) or invalid UTF-8 is quoted.
 // Repository names and reasons are read from files another program may have
 // written; a name must not be able to rewrite the screen or forge a line.
+//
+// Also refused: line and paragraph separators (Zl, Zp: U+2028/2029 break a line
+// on some terminals and log viewers), U+00A0 (looks like a space, so two names
+// differ invisibly), private-use runes (Co, no agreed glyph) and the invisible
+// fillers in Other_Default_Ignorable_Code_Point (Hangul fillers U+115F, U+1160,
+// U+3164, U+FFA0, and others). U+180E is Cf and already covered. Other Zs runes
+// such as U+3000 stay: descriptions in CJK text use them legitimately.
 func unprintable(r rune) bool {
-	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Bidi_Control, r)
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Bidi_Control, r) ||
+		unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || r == 0xa0 ||
+		unicode.Is(unicode.Co, r) || unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r)
 }
 
 func safe(s string) string {

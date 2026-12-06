@@ -373,6 +373,46 @@ func TestAnEntryOlderThanTheLastPushIsUnread(t *testing.T) {
 	}
 }
 
+// R2: the widened refusal set, both sides.
+func TestSafeRefusesSeparatorsPrivateUseAndFillers(t *testing.T) {
+	refused := map[string]rune{
+		"line separator": 0x2028, "paragraph separator": 0x2029, "no-break space": 0xa0,
+		"private use": 0xe000, "private use plane 15": 0xf0000,
+		"hangul choseong filler": 0x115f, "hangul jungseong filler": 0x1160,
+		"hangul filler": 0x3164, "halfwidth hangul filler": 0xffa0, "mongolian vowel separator": 0x180e,
+		"combining grapheme joiner": 0x34f,
+	}
+	for name, r := range refused {
+		s := "a" + string(r) + "b"
+		if got := safe(s); got == s || !strings.HasPrefix(got, `"`) {
+			t.Errorf("%s (%U) passed through safe: %q", name, r, got)
+		}
+	}
+	for _, s := range []string{"a b", "ideographic　space", "emoji ❤️", "é à ü", "名前 repo", "tab-free text"} {
+		if got := safe(s); got != s {
+			t.Errorf("safe(%q) refused legitimate text: %q", s, got)
+		}
+	}
+}
+
+// R1: a hostile repository or module name is escaped by render, never raw.
+func TestRenderEscapesAHostileRepositoryName(t *testing.T) {
+	for _, name := range []string{"evil\x1b[2J", "a\nb/forged", "x‮y", "p q", "n m", "", "\xff"} {
+		var b strings.Builder
+		render(&b, []hit{{r: repo{Org: "o", Name: name, Desc: "d"}, matches: []string{"file:x"}}})
+		out := b.String()
+		if strings.Contains(out, name) {
+			t.Errorf("name %q appears raw in %q", name, out)
+		}
+		if !strings.Contains(out, `"o/`) {
+			t.Errorf("name %q was not quoted: %q", name, out)
+		}
+		if strings.Count(out, "\n") != 2 {
+			t.Errorf("name %q changed the line count: %q", name, out)
+		}
+	}
+}
+
 // N2 and N4: rendered hits and bidi/format runes.
 func TestRenderEscapesIndexDataAndSafeRefusesBidi(t *testing.T) {
 	var b strings.Builder
